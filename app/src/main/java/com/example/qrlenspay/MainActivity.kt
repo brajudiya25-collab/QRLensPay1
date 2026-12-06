@@ -9,6 +9,7 @@ import android.content.pm.ResolveInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.widget.TextView
@@ -16,6 +17,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
@@ -33,8 +35,13 @@ import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
+/**
+ * A single logical back-camera ID can expose several physical lens IDs.
+ * We keep both IDs so each lens can be bound reliably.
+ */
 data class LensOption(
-    val cameraId: String?,
+    val logicalCameraId: String,
+    val physicalCameraId: String?,
     val focalLengthMm: Float,
     val label: String,
     val megapixels: Double = 0.0,
@@ -50,7 +57,6 @@ class MainActivity : AppCompatActivity() {
 
     private var cameraProvider: ProcessCameraProvider? = null
     private val lensOptions = mutableListOf<LensOption>()
-
     private var currentLensIndex = 0
     private var isHandlingScan = false
 
@@ -61,9 +67,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val requestPermissionLauncher =
-        registerForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { granted ->
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
                 startCamera()
             } else {
@@ -84,16 +88,10 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
+        btnSwitchLens.setOnClickListener { showLensPickerDialog() }
 
-        btnSwitchLens.setOnClickListener {
-            showLensPickerDialog()
-        }
-
-        if (
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
         ) {
             startCamera()
         } else {
@@ -111,11 +109,7 @@ class MainActivity : AppCompatActivity() {
                 bindUseCases()
             } catch (e: Exception) {
                 Log.e(TAG, "ProcessCameraProvider start failed", e)
-                Toast.makeText(
-                    this,
-                    "Camera start nahi ho payi",
-                    Toast.LENGTH_LONG
-                ).show()
+                Toast.makeText(this, "Camera start nahi ho payi", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -123,127 +117,173 @@ class MainActivity : AppCompatActivity() {
     private fun discoverBackLenses() {
         lensOptions.clear()
 
-        val manager =
-            getSystemService(Context.CAMERA_SERVICE) as CameraManager
-
-        val discovered = mutableListOf<LensOption>()
+        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
         try {
-            for (cameraId in manager.cameraIdList) {
-                val characteristics = try {
-                    manager.getCameraCharacteristics(cameraId)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Characteristics unavailable: $cameraId")
-                    continue
+            // Find a logical back-facing camera first.
+            val logicalBackId = manager.cameraIdList.firstOrNull { cameraId ->
+                val characteristics = manager.getCameraCharacteristics(cameraId)
+                characteristics.get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: run {
+                useFallbackSingleLens()
+                return
+            }
+
+            val logicalCharacteristics =
+                manager.getCameraCharacteristics(logicalBackId)
+
+            val physicalIds =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        logicalCharacteristics.physicalCameraIds
+                            .toList()
+                            .sorted()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
                 }
 
-                val facing =
-                    characteristics.get(
-                        CameraCharacteristics.LENS_FACING
-                    )
+            Log.i(
+                TAG,
+                "Logical back camera=$logicalBackId; physical IDs=${physicalIds.joinToString()}"
+            )
 
-                if (facing != CameraCharacteristics.LENS_FACING_BACK) {
-                    continue
+            if (physicalIds.isEmpty()) {
+                // Some devices hide physical lenses behind the logical camera.
+                // Android then exposes only the logical camera ID.
+                addLogicalLens(manager, logicalBackId)
+            } else {
+                for (physicalId in physicalIds) {
+                    addPhysicalLens(manager, logicalBackId, physicalId)
                 }
 
-                val focalLength =
-                    characteristics
-                        .get(
-                            CameraCharacteristics
-                                .LENS_INFO_AVAILABLE_FOCAL_LENGTHS
-                        )
-                        ?.firstOrNull()
-
-                if (focalLength == null) continue
-
-                val sensorSize =
-                    characteristics.get(
-                        CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE
-                    )
-
-                val megapixels = sensorSize?.let {
-                    (it.width.toLong() * it.height.toLong()) /
-                        1_000_000.0
-                } ?: 0.0
-
-                val minimumFocusDistance =
-                    characteristics.get(
-                        CameraCharacteristics
-                            .LENS_INFO_MINIMUM_FOCUS_DISTANCE
-                    ) ?: 0f
-
-                discovered.add(
-                    LensOption(
-                        cameraId = cameraId,
-                        focalLengthMm = focalLength,
-                        label = "",
-                        megapixels = megapixels,
-                        minFocusDiopters = minimumFocusDistance
-                    )
-                )
-
-                Log.i(
-                    TAG,
-                    "Back camera: id=$cameraId, " +
-                        "focal=$focalLength mm, " +
-                        "MP=$megapixels, " +
-                        "minimumFocusDiopters=" +
-                        minimumFocusDistance
-                )
+                // Also add the logical camera if no usable physical lens was found.
+                if (lensOptions.isEmpty()) {
+                    addLogicalLens(manager, logicalBackId)
+                }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Camera discovery failed", e)
-        }
-
-        if (discovered.isEmpty()) {
+            Log.e(TAG, "Camera characteristics lookup failed", e)
             useFallbackSingleLens()
             return
         }
 
-        lensOptions.addAll(discovered)
+        if (lensOptions.isEmpty()) {
+            useFallbackSingleLens()
+            return
+        }
+
         finalizeLensLabels()
+    }
+
+    private fun addLogicalLens(manager: CameraManager, logicalCameraId: String) {
+        try {
+            val characteristics = manager.getCameraCharacteristics(logicalCameraId)
+            val focalLength = characteristics
+                .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.firstOrNull()
+                ?: 0f
+
+            val sensorSize = characteristics
+                .get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+
+            val megapixels = sensorSize?.let {
+                it.width.toLong() * it.height.toLong() / 1_000_000.0
+            } ?: 0.0
+
+            val minimumFocusDistance = characteristics
+                .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                ?: 0f
+
+            lensOptions.add(
+                LensOption(
+                    logicalCameraId = logicalCameraId,
+                    physicalCameraId = null,
+                    focalLengthMm = focalLength,
+                    label = "",
+                    megapixels = megapixels,
+                    minFocusDiopters = minimumFocusDistance
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not add logical lens $logicalCameraId", e)
+        }
+    }
+
+    private fun addPhysicalLens(
+        manager: CameraManager,
+        logicalCameraId: String,
+        physicalCameraId: String
+    ) {
+        try {
+            val characteristics =
+                manager.getCameraCharacteristics(physicalCameraId)
+
+            val focalLength = characteristics
+                .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.firstOrNull()
+
+            if (focalLength == null) {
+                Log.w(TAG, "No focal length for physical camera $physicalCameraId")
+                return
+            }
+
+            val sensorSize = characteristics
+                .get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+
+            val megapixels = sensorSize?.let {
+                it.width.toLong() * it.height.toLong() / 1_000_000.0
+            } ?: 0.0
+
+            val minimumFocusDistance = characteristics
+                .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                ?: 0f
+
+            lensOptions.add(
+                LensOption(
+                    logicalCameraId = logicalCameraId,
+                    physicalCameraId = physicalCameraId,
+                    focalLengthMm = focalLength,
+                    label = "",
+                    megapixels = megapixels,
+                    minFocusDiopters = minimumFocusDistance
+                )
+            )
+
+            Log.i(
+                TAG,
+                "Physical camera=$physicalCameraId, " +
+                    "focal=$focalLength mm, MP=$megapixels, " +
+                    "minimumFocus=$minimumFocusDistance"
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read physical camera $physicalCameraId", e)
+        }
     }
 
     private fun finalizeLensLabels() {
         if (lensOptions.size == 1) {
-            lensOptions[0] =
-                lensOptions[0].copy(label = "Wide")
+            lensOptions[0] = lensOptions[0].copy(label = "Wide")
             currentLensIndex = 0
             return
         }
 
-        lensOptions.sortBy {
-            it.focalLengthMm
-        }
+        lensOptions.sortBy { it.focalLengthMm }
 
-        val minimumFocalLength =
-            lensOptions.first().focalLengthMm
+        val minimumFocal = lensOptions.first().focalLengthMm
+        val maximumFocal = lensOptions.last().focalLengthMm
+        val maximumMegapixels = lensOptions.maxOf { it.megapixels }
 
-        val maximumFocalLength =
-            lensOptions.last().focalLengthMm
-
-        val maximumMegapixels =
-            lensOptions.maxOf {
-                it.megapixels
-            }
-
-        val labeled = lensOptions.mapIndexed { index, lens ->
+        val labeled = lensOptions.map { lens ->
             val label = when {
-                lens.minFocusDiopters > 4f -> "Macro"
-
-                lens.focalLengthMm == minimumFocalLength ->
-                    "UW"
-
-                lens.focalLengthMm == maximumFocalLength ->
-                    "Telephoto"
-
-                lens.megapixels == maximumMegapixels ->
-                    "Wide"
-
-                index == lensOptions.lastIndex ->
-                    "Telephoto"
-
-                else -> "Lens ${index + 1}"
+                lens.minFocusDiopters >= 4f && lens.megapixels < 15.0 -> "Macro"
+                lens.focalLengthMm == minimumFocal -> "UW"
+                lens.focalLengthMm == maximumFocal -> "Telephoto"
+                lens.megapixels == maximumMegapixels -> "Wide"
+                else -> "Lens"
             }
 
             lens.copy(label = label)
@@ -252,25 +292,35 @@ class MainActivity : AppCompatActivity() {
         lensOptions.clear()
         lensOptions.addAll(labeled)
 
-        currentLensIndex =
-            lensOptions.indexOfFirst {
-                it.label == "Wide"
-            }.takeIf {
-                it >= 0
-            } ?: 0
+        currentLensIndex = lensOptions.indexOfFirst { it.label == "Wide" }
+            .takeIf { it >= 0 } ?: 0
     }
 
     private fun useFallbackSingleLens() {
         lensOptions.clear()
-        lensOptions.add(
-            LensOption(
-                cameraId = null,
-                focalLengthMm = 0f,
-                label = "Default",
-                megapixels = 0.0,
-                minFocusDiopters = 0f
-            )
-        )
+
+        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+
+        try {
+            val logicalBackId = manager.cameraIdList.firstOrNull { cameraId ->
+                manager.getCameraCharacteristics(cameraId)
+                    .get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            }
+
+            if (logicalBackId != null) {
+                lensOptions.add(
+                    LensOption(
+                        logicalCameraId = logicalBackId,
+                        physicalCameraId = null,
+                        focalLengthMm = 0f,
+                        label = "Default"
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Fallback camera lookup failed", e)
+        }
 
         currentLensIndex = 0
     }
@@ -281,24 +331,17 @@ class MainActivity : AppCompatActivity() {
         if (lensOptions.size == 1) {
             Toast.makeText(
                 this,
-                "Is device par sirf ek lens available hai",
+                "Is device par sirf ek hi back camera available hai",
                 Toast.LENGTH_SHORT
             ).show()
             return
         }
 
-        val labels = lensOptions
-            .map {
-                it.label
-            }
-            .toTypedArray()
+        val labels = lensOptions.map { it.label }.toTypedArray()
 
         AlertDialog.Builder(this)
             .setTitle("Lens chuno")
-            .setSingleChoiceItems(
-                labels,
-                currentLensIndex
-            ) { dialog, index ->
+            .setSingleChoiceItems(labels, currentLensIndex) { dialog, index ->
                 currentLensIndex = index
                 bindUseCases()
                 dialog.dismiss()
@@ -315,122 +358,102 @@ class MainActivity : AppCompatActivity() {
         provider.unbindAll()
 
         val lens = lensOptions[currentLensIndex]
+        btnSwitchLens.text = "Lens: ${lens.label} · tap to choose"
 
-        btnSwitchLens.text =
-            "Lens: ${lens.label} · tap to choose"
-
-        val previewBuilder = Preview.Builder()
-
-        val analysisBuilder =
-            ImageAnalysis.Builder()
-                .setBackpressureStrategy(
-                    ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
-                )
-
-        lens.cameraId?.let { cameraId ->
-            try {
-                Camera2Interop.Extender(previewBuilder)
-                    .setPhysicalCameraId(cameraId)
-
-                Camera2Interop.Extender(analysisBuilder)
-                    .setPhysicalCameraId(cameraId)
-            } catch (e: Exception) {
-                Log.w(
-                    TAG,
-                    "Physical camera interop unavailable " +
-                        "for camera $cameraId",
-                    e
-                )
-            }
-        }
-
-        val preview =
-            previewBuilder.build().apply {
-                setSurfaceProvider(
-                    previewView.surfaceProvider
-                )
-            }
-
-        val analysis =
-            analysisBuilder.build().apply {
-                setAnalyzer(cameraExecutor) { imageProxy ->
-                    analyzeFrame(imageProxy)
+        val cameraSelector = CameraSelector.Builder()
+            .addCameraFilter { cameraInfos ->
+                cameraInfos.filter { cameraInfo ->
+                    try {
+                        Camera2CameraInfo
+                            .from(cameraInfo)
+                            .cameraId == lens.logicalCameraId
+                    } catch (_: Exception) {
+                        false
+                    }
                 }
             }
+            .build()
+
+        val previewBuilder = Preview.Builder()
+        val analysisBuilder = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+
+        lens.physicalCameraId?.let { physicalId ->
+            Camera2Interop.Extender(previewBuilder)
+                .setPhysicalCameraId(physicalId)
+
+            Camera2Interop.Extender(analysisBuilder)
+                .setPhysicalCameraId(physicalId)
+        }
+
+        val preview = previewBuilder.build().apply {
+            setSurfaceProvider(previewView.surfaceProvider)
+        }
+
+        val analysis = analysisBuilder.build().apply {
+            setAnalyzer(cameraExecutor) { imageProxy ->
+                analyzeFrame(imageProxy)
+            }
+        }
 
         try {
             provider.bindToLifecycle(
                 this,
-                CameraSelector.DEFAULT_BACK_CAMERA,
+                cameraSelector,
                 preview,
                 analysis
             )
 
-            statusText.text =
-                "${lens.label} lens active"
+            statusText.text = "${lens.label} lens active"
 
             Log.i(
                 TAG,
-                "Selected lens: ${lens.label}, " +
-                    "cameraId=${lens.cameraId}"
+                "Bound logical=${lens.logicalCameraId}, " +
+                    "physical=${lens.physicalCameraId}, label=${lens.label}"
             )
         } catch (e: Exception) {
             Log.e(
                 TAG,
-                "Selected lens bind failed: " +
-                    "${lens.label}, camera=${lens.cameraId}",
+                "Lens bind failed: logical=${lens.logicalCameraId}, " +
+                    "physical=${lens.physicalCameraId}, label=${lens.label}",
                 e
             )
 
-            tryFallbackBinding(provider)
+            bindDefaultFallback(provider)
         }
     }
 
-    private fun tryFallbackBinding(
-        provider: ProcessCameraProvider
-    ) {
+    private fun bindDefaultFallback(provider: ProcessCameraProvider) {
         try {
-            val preview =
-                Preview.Builder()
-                    .build()
-                    .apply {
-                        setSurfaceProvider(
-                            previewView.surfaceProvider
-                        )
-                    }
+            val fallbackPreview = Preview.Builder().build().apply {
+                setSurfaceProvider(previewView.surfaceProvider)
+            }
 
-            val analysis =
-                ImageAnalysis.Builder()
-                    .setBackpressureStrategy(
-                        ImageAnalysis
-                            .STRATEGY_KEEP_ONLY_LATEST
-                    )
-                    .build()
-                    .apply {
-                        setAnalyzer(cameraExecutor) {
-                                imageProxy ->
-                            analyzeFrame(imageProxy)
-                        }
+            val fallbackAnalysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .apply {
+                    setAnalyzer(cameraExecutor) { imageProxy ->
+                        analyzeFrame(imageProxy)
                     }
+                }
 
             provider.unbindAll()
 
             provider.bindToLifecycle(
                 this,
                 CameraSelector.DEFAULT_BACK_CAMERA,
-                preview,
-                analysis
+                fallbackPreview,
+                fallbackAnalysis
             )
 
             Toast.makeText(
                 this,
-                "Selected lens support nahi hua, " +
-                    "default camera chal raha hai",
-                Toast.LENGTH_SHORT
+                "Selected lens is phone par support nahi hua",
+                Toast.LENGTH_LONG
             ).show()
         } catch (e: Exception) {
-            Log.e(TAG, "Fallback camera bind failed", e)
-
+            Log.e(TAG, "Default camera fallback failed", e)
             Toast.makeText(
                 this,
                 "Camera start nahi ho payi: ${e.message}",
@@ -452,37 +475,24 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val inputImage =
-            InputImage.fromMediaImage(
-                mediaImage,
-                imageProxy.imageInfo.rotationDegrees
-            )
+        val inputImage = InputImage.fromMediaImage(
+            mediaImage,
+            imageProxy.imageInfo.rotationDegrees
+        )
 
         scanner.process(inputImage)
             .addOnSuccessListener { barcodes ->
-                val barcode =
-                    barcodes.firstOrNull {
-                        !it.rawValue.isNullOrBlank()
-                    }
+                val value = barcodes
+                    .firstOrNull { !it.rawValue.isNullOrBlank() }
+                    ?.rawValue
 
-                val value = barcode?.rawValue
-
-                if (
-                    value != null &&
-                    !isHandlingScan
-                ) {
+                if (value != null && !isHandlingScan) {
                     isHandlingScan = true
-                    runOnUiThread {
-                        handleScannedValue(value)
-                    }
+                    runOnUiThread { handleScannedValue(value) }
                 }
             }
-            .addOnFailureListener { exception ->
-                Log.e(
-                    TAG,
-                    "Barcode scan failed",
-                    exception
-                )
+            .addOnFailureListener { e ->
+                Log.e(TAG, "Barcode scan failed", e)
             }
             .addOnCompleteListener {
                 imageProxy.close()
@@ -490,72 +500,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleScannedValue(raw: String) {
-        statusText.text =
-            "QR mil gaya — payment app khol rahe hain..."
+        statusText.text = "QR mil gaya — payment app khol rahe hain..."
 
         val uri = Uri.parse(raw)
+        val isUpi = raw.startsWith("upi://", ignoreCase = true) ||
+            uri.scheme.equals("upi", ignoreCase = true)
 
-        val isUpi =
-            raw.startsWith(
-                "upi://",
-                ignoreCase = true
-            ) ||
-                uri.scheme.equals(
-                    "upi",
-                    ignoreCase = true
-                )
-
-        when {
-            isUpi -> {
-                openPaymentChooser(raw)
-            }
-
-            raw.startsWith("http://", true) ||
-                raw.startsWith("https://", true) -> {
-                try {
-                    startActivity(
-                        Intent(
-                            Intent.ACTION_VIEW,
-                            uri
-                        )
-                    )
-                } catch (_:
-                    ActivityNotFoundException
-                ) {
-                    Toast.makeText(
-                        this,
-                        "Link kholne wala app nahi mila",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-
-                resumeScanningAfterDelay()
-            }
-
-            else -> {
+        if (isUpi) {
+            openPaymentChooser(raw)
+        } else if (raw.startsWith("http://", true) ||
+            raw.startsWith("https://", true)
+        ) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            } catch (_: ActivityNotFoundException) {
                 Toast.makeText(
                     this,
-                    "Ye payment QR nahi lagta: $raw",
-                    Toast.LENGTH_LONG
+                    "Link kholne wala app nahi mila",
+                    Toast.LENGTH_SHORT
                 ).show()
-
-                resumeScanningAfterDelay()
             }
+            resumeScanningAfterDelay()
+        } else {
+            Toast.makeText(
+                this,
+                "Ye payment QR nahi lagta: $raw",
+                Toast.LENGTH_LONG
+            ).show()
+            resumeScanningAfterDelay()
         }
     }
 
     private fun openPaymentChooser(upiUri: String) {
-        val baseIntent =
-            Intent(
-                Intent.ACTION_VIEW,
-                Uri.parse(upiUri)
-            )
-
+        val baseIntent = Intent(Intent.ACTION_VIEW, Uri.parse(upiUri))
         val resolveInfos: List<ResolveInfo> =
-            packageManager.queryIntentActivities(
-                baseIntent,
-                0
-            )
+            packageManager.queryIntentActivities(baseIntent, 0)
 
         if (resolveInfos.isEmpty()) {
             Toast.makeText(
@@ -563,78 +542,46 @@ class MainActivity : AppCompatActivity() {
                 "Koi UPI payment app installed nahi mila",
                 Toast.LENGTH_LONG
             ).show()
-
             resumeScanningAfterDelay()
             return
         }
 
         if (resolveInfos.size == 1) {
-            launchUpiApp(
-                upiUri,
-                resolveInfos[0]
-            )
-
+            launchUpiApp(upiUri, resolveInfos[0])
             resumeScanningAfterDelay()
             return
         }
 
-        val appLabels =
-            resolveInfos
-                .map {
-                    it.loadLabel(packageManager)
-                        .toString()
-                }
-                .toTypedArray()
+        val appLabels = resolveInfos
+            .map { it.loadLabel(packageManager).toString() }
+            .toTypedArray()
 
         AlertDialog.Builder(this)
             .setTitle("Payment app chuno")
             .setItems(appLabels) { dialog, index ->
-                launchUpiApp(
-                    upiUri,
-                    resolveInfos[index]
-                )
-
+                launchUpiApp(upiUri, resolveInfos[index])
                 dialog.dismiss()
             }
-            .setOnCancelListener {
-                resumeScanningAfterDelay()
-            }
-            .setOnDismissListener {
-                resumeScanningAfterDelay()
-            }
+            .setOnCancelListener { resumeScanningAfterDelay() }
+            .setOnDismissListener { resumeScanningAfterDelay() }
             .show()
     }
 
-    private fun launchUpiApp(
-        upiUri: String,
-        resolveInfo: ResolveInfo
-    ) {
+    private fun launchUpiApp(upiUri: String, resolveInfo: ResolveInfo) {
         try {
-            val explicitIntent =
-                Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse(upiUri)
-                ).apply {
-                    setClassName(
-                        resolveInfo
-                            .activityInfo
-                            .packageName,
-                        resolveInfo
-                            .activityInfo
-                            .name
-                    )
-
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK
-                    )
-                }
+            val explicitIntent = Intent(Intent.ACTION_VIEW, Uri.parse(upiUri)).apply {
+                setClassName(
+                    resolveInfo.activityInfo.packageName,
+                    resolveInfo.activityInfo.name
+                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
 
             startActivity(explicitIntent)
         } catch (e: ActivityNotFoundException) {
             Toast.makeText(
                 this,
-                "Ye app payment nahi khol paayi: " +
-                    e.message,
+                "Ye app payment nahi khol paayi: ${e.message}",
                 Toast.LENGTH_LONG
             ).show()
         } catch (e: SecurityException) {
@@ -649,18 +596,15 @@ class MainActivity : AppCompatActivity() {
     private fun resumeScanningAfterDelay() {
         previewView.postDelayed({
             isHandlingScan = false
-            statusText.text =
-                "QR code ko frame ke andar laayein"
+            statusText.text = "QR code ko frame ke andar laayein"
         }, 2500)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-
         if (::cameraExecutor.isInitialized) {
             cameraExecutor.shutdown()
         }
-
         scanner.close()
     }
 
